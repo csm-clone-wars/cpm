@@ -12,6 +12,7 @@ See [TUTORIAL.md](TUTORIAL.md) for a complete walkthrough and reference.
 - Supports both binary (`bin`) and static library (`lib`, archived with `ar`) projects
 - Debug (`-g -O0`) and release (`-O2 -DNDEBUG`) profiles
 - Built-in `check` (`-fsyntax-only`) and `test` runner for `tests/*.c`
+- Go-like git dependencies via `cpm get <repo>[@<ref>]` and `cpm remove <repo>` with global caching and `cpm.lock`
 - Discovers `cpm.toml` automatically in the current or any parent directory
 
 ## Build
@@ -52,6 +53,8 @@ cpm build
 | `cpm check [--release] [-v] [-j N]` | Syntax-check sources without linking |
 | `cpm run [--release] [-v] [-- <args>...]` | Build and run the binary |
 | `cpm test [--release] [-v]` | Compile and run tests in `tests/` |
+| `cpm get [<repo>[@<ref>]]` | Fetch a git `cpm` library (e.g. `github.com/user/lib@v1.0.0`) and add it to `[dependencies]` |
+| `cpm remove <repo>` | Remove a dependency from `[dependencies]` and update or delete `cpm.lock` |
 | `cpm clean` | Remove the build output directory |
 
 ## Configuration (`cpm.toml`)
@@ -72,6 +75,10 @@ cflags = ["-Wall", "-Wextra"]
 ldflags = []
 libs = []             # e.g. ["m", "pthread"] -> -lm -lpthread
 output_dir = "build"
+
+# Git library dependencies (managed by `cpm get` / `cpm remove` and pinned in cpm.lock):
+# [dependencies]
+# "github.com/user/mymath" = "v1.0.0"
 
 # Optional profile overrides:
 # [profile.debug]

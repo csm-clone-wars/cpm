@@ -19,10 +19,11 @@
 11. [Linking System & External Libraries](#11-linking-system--external-libraries)
 12. [Building a Static Library (`type = "lib"`)](#12-building-a-static-library-type--lib)
 13. [Using a Static Library from a Binary Project](#13-using-a-static-library-from-a-binary-project)
-14. [Initializing an Existing C Project (`cpm init`)](#14-initializing-an-existing-c-project-cpm-init)
-15. [How Incremental & Parallel Builds Work](#15-how-incremental--parallel-builds-work)
-16. [Subdirectory Discovery & Environment Variables](#16-subdirectory-discovery--environment-variables)
-17. [Cleaning & Troubleshooting](#17-cleaning--troubleshooting)
+14. [Managing Git Dependencies (`cpm get` & `cpm remove`)](#14-managing-git-dependencies-cpm-get--cpm-remove)
+15. [Initializing an Existing C Project (`cpm init`)](#15-initializing-an-existing-c-project-cpm-init)
+16. [How Incremental & Parallel Builds Work](#16-how-incremental--parallel-builds-work)
+17. [Subdirectory Discovery & Environment Variables](#17-subdirectory-discovery--environment-variables)
+18. [Cleaning & Troubleshooting](#18-cleaning--troubleshooting)
 
 ---
 
@@ -31,6 +32,7 @@
 You need:
 
 - **GCC** (and `ar` from binutils for static libraries)
+- **Git** (optional, required only for `cpm get` and git dependencies)
 - **Rust / Cargo** (to compile `cpm` itself)
 
 Check that they are available:
@@ -161,6 +163,8 @@ mylib/
 | `check` | `cpm check [BUILD_OPTS]` | Run `gcc -fsyntax-only` on all sources without linking |
 | `run` | `cpm run [BUILD_OPTS] [-- <args>...]` | Build (if needed) and execute a binary project |
 | `test` | `cpm test [BUILD_OPTS]` | Compile and run every `.c` file under `tests/` |
+| `get` | `cpm get [<repo>[@<ref>]]` | Fetch a git `cpm` library and add it to `[dependencies]` (or sync all with no args) |
+| `remove` | `cpm remove <repo>` | Remove a dependency from `[dependencies]` and update/prune `cpm.lock` |
 | `clean` | `cpm clean` | Delete the configured `output_dir` (default: `build/`) |
 | `help` | `cpm help`, `cpm -h`, `cpm --help` | Print usage information |
 | `version` | `cpm version`, `cpm -V`, `cpm --version` | Print version string |
@@ -243,6 +247,18 @@ name = "minimal"
 | `ldflags` | string[] | `[]` | Extra linker flags placed *after* object files |
 | `libs` | string[] | `[]` | Libraries to link (`"m"` becomes `-lm`; `"-lm"` is passed as-is) |
 | `output_dir` | string | `"build"` | Root directory for build artifacts and `cpm clean` |
+
+#### `[dependencies]`
+
+Maps git repository specs (quoted when they contain `/`, `.`, or `:`) to a branch, tag, commit SHA, or `"HEAD"`:
+
+```toml
+[dependencies]
+"github.com/user/mymath" = "v1.0.0"
+"github.com/user/utils" = "main"
+```
+
+Managed automatically by `cpm get` and `cpm remove`. Resolved exact commits are pinned in `cpm.lock`.
 
 #### `[profile.debug]` and `[profile.release]`
 
@@ -668,7 +684,80 @@ ldflags = ["-L../mymath/build/release"]
 
 ---
 
-## 14. Initializing an Existing C Project (`cpm init`)
+## 14. Managing Git Dependencies (`cpm get` & `cpm remove`)
+
+`cpm` can fetch `type = "lib"` packages directly from git repositories (such as GitHub, GitLab, self-hosted git, or local `file://` repos), cache them globally, pin exact commits in `cpm.lock`, and compile/link them automatically.
+
+### Adding a Dependency
+
+```sh
+# Fetch latest HEAD from GitHub
+cpm get github.com/user/mymath
+
+# Pin to a tag, branch, or commit SHA
+cpm get github.com/user/mymath@v1.0.0
+cpm get github.com/user/utils@main
+cpm get https://github.com/user/foo.git@0123456789ab
+```
+
+Supported repository formats:
+- Go-style shorthand: `github.com/user/repo[@ref]` (expanded to `https://github.com/user/repo.git`)
+- Full URLs: `https://...`, `http://...`, `ssh://...`, `git://...`, `file://...`
+- SCP-style SSH: `git@github.com:user/repo.git[@ref]`
+- Local paths: `/path/to/repo`, `./repo`, `../repo`
+
+When you run `cpm get <repo>[@<ref>]`:
+1. `cpm` clones the repository into the global cache (using `--depth 1` where possible).
+2. Verifies the repository contains a `cpm.toml` with `type = "lib"` (binary projects are rejected).
+3. Adds or updates the entry under `[dependencies]` in `cpm.toml` (preserving comments and other sections).
+4. Recursively resolves any transitive dependencies and writes exact 40-character commit SHAs to `cpm.lock`.
+
+### Syncing Dependencies on a Fresh Machine
+
+Run `cpm get` with no arguments to download all dependencies listed in `cpm.toml` into the global cache (using the commits pinned in `cpm.lock` when present):
+
+```sh
+cpm get
+```
+
+`cpm build`, `cpm check`, `cpm run`, and `cpm test` also fetch missing dependencies automatically, compile static archives into `<output_dir>/<profile>/deps/<name>-<short_commit>/lib<name>.a`, pass `-I` header directories, and link archives in topological order (dependents before dependencies) along with transitive `ldflags` and `libs`.
+
+Header-only `type = "lib"` repositories (no `.c` files) are supported — their `include/` paths and link flags are propagated without creating an archive.
+
+### Overriding a Transitive Dependency
+
+If a library depends on `corelib@v1.0.0` and your application wants `corelib@v2.0.0`, add it directly to your application:
+
+```sh
+cpm get github.com/user/corelib@v2.0.0
+```
+
+Direct entries in the root project's `cpm.toml` take precedence over transitive versions.
+
+### Removing a Dependency
+
+```sh
+cpm remove github.com/user/mymath
+```
+
+`cpm remove`:
+- Matches by exact key, canonical module path (e.g. `https://github.com/user/mymath.git` matches `github.com/user/mymath`), or with an optional `@ref` suffix.
+- Removes the entry from `[dependencies]` in `cpm.toml` (and removes the `[dependencies]` header itself if no entries or comments remain).
+- Re-syncs `cpm.lock` to prune orphaned transitive dependencies, or deletes `cpm.lock` entirely if no dependencies remain.
+
+### Global Cache Location
+
+`cpm` stores fetched repositories in the first set location:
+
+| Variable | Cache Directory |
+| --- | --- |
+| `CPM_HOME` | `$CPM_HOME/pkg` |
+| `XDG_CACHE_HOME` | `$XDG_CACHE_HOME/cpm/pkg` |
+| `HOME` | `$HOME/.cpm/pkg` |
+
+---
+
+## 15. Initializing an Existing C Project (`cpm init`)
 
 If you already have a folder containing C code:
 
@@ -691,7 +780,7 @@ cpm init --lib --name my_existing_lib
 
 ---
 
-## 15. How Incremental & Parallel Builds Work
+## 16. How Incremental & Parallel Builds Work
 
 `cpm` uses three mechanisms to keep rebuilds fast and reliable:
 
@@ -705,11 +794,11 @@ Object files mirror your source tree under `<output_dir>/<profile>/obj/` (for ex
 
 ---
 
-## 16. Subdirectory Discovery & Environment Variables
+## 17. Subdirectory Discovery & Environment Variables
 
 ### Running from Subdirectories
 
-Like Cargo, `cpm` walks upward from your current working directory to find `cpm.toml`. You can run `cpm build`, `cpm check`, `cpm run`, `cpm test`, or `cpm clean` from `src/`, `include/`, or any nested folder inside your project.
+Like Cargo, `cpm` walks upward from your current working directory to find `cpm.toml`. You can run `cpm build`, `cpm check`, `cpm run`, `cpm test`, `cpm get`, `cpm remove`, or `cpm clean` from `src/`, `include/`, or any nested folder inside your project.
 
 ### Disabling Colors
 
@@ -719,9 +808,17 @@ Status output on stderr uses ANSI colors when connected to a terminal. Set `NO_C
 NO_COLOR=1 cpm build
 ```
 
+### Customizing the Dependency Cache
+
+Override the global git dependency cache location with `CPM_HOME` (or `XDG_CACHE_HOME`):
+
+```sh
+CPM_HOME=/tmp/cpm-cache cpm get github.com/user/mymath@v1.0.0
+```
+
 ---
 
-## 17. Cleaning & Troubleshooting
+## 18. Cleaning & Troubleshooting
 
 ### Clean All Build Artifacts
 
@@ -746,6 +843,9 @@ Removes `output_dir` (default: `build/`).
 | `failed to invoke 'ar'` | `ar` (from GNU `binutils`) is missing. Install `binutils` to build `type = "lib"` projects. |
 | Unexpected flags missing in release/debug | Remember `[profile.debug]` / `[profile.release]` replace defaults rather than appending — include `-g -O0` or `-O2 -DNDEBUG` explicitly if you still want them. |
 | `cpm run` fails on a library project | Libraries produce `lib<name>.a`, not an executable. Use `cpm build` or add tests in `tests/` and run `cpm test`. |
+| `dependency '...' is a binary project, not a library` | `cpm get` only accepts `type = "lib"` repositories. |
+| `failed to invoke 'git'` | Install `git` and ensure it is on `PATH` when fetching git dependencies. |
+| `dependency '...' is not listed in [dependencies]` | Check the exact key in `cpm.toml` before running `cpm remove`. |
 
 ### Debugging a Build
 

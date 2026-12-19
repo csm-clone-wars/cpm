@@ -1,6 +1,7 @@
 mod builder;
 mod cli;
 mod config;
+mod deps;
 mod project;
 mod util;
 
@@ -58,6 +59,16 @@ fn run() -> Result<i32, String> {
         Command::Test(opts) => {
             let (root, cfg) = load_current_project()?;
             builder::cmd_test(&root, &cfg, &opts)?;
+            Ok(0)
+        }
+        Command::Get { repo } => {
+            let (root, cfg) = load_current_project()?;
+            deps::cmd_get(&root, &cfg, repo.as_deref())?;
+            Ok(0)
+        }
+        Command::Remove { repo } => {
+            let (root, cfg) = load_current_project()?;
+            deps::cmd_remove(&root, &cfg, &repo)?;
             Ok(0)
         }
         Command::Clean => {

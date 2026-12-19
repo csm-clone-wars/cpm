@@ -16,6 +16,12 @@ pub enum Command {
         args: Vec<String>,
     },
     Test(BuildArgs),
+    Get {
+        repo: Option<String>,
+    },
+    Remove {
+        repo: String,
+    },
     Clean,
     Help,
     Version,
@@ -45,6 +51,8 @@ COMMANDS:
     check           Syntax-check the current project without linking
     run             Build and run the current binary project
     test            Compile and run tests in tests/
+    get [repo]      Fetch a git cpm library and add it to [dependencies]
+    remove <repo>   Remove a dependency from [dependencies] and update cpm.lock
     clean           Remove the build directory
     help            Print this help message
 
@@ -62,6 +70,8 @@ EXAMPLES:
     cd hello && cpm run
     cpm build --release
     cpm test
+    cpm get github.com/user/mymath@v1.0.0
+    cpm remove github.com/user/mymath
     cpm run -- arg1 arg2",
         VERSION
     );
@@ -83,6 +93,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         "build" => Ok(Command::Build(parse_build_args(&rest, false)?.0)),
         "check" => Ok(Command::Check(parse_build_args(&rest, false)?.0)),
         "test" => Ok(Command::Test(parse_build_args(&rest, false)?.0)),
+        "get" => parse_get(&rest),
+        "remove" => parse_remove(&rest),
         "run" => {
             let (build, args) = parse_build_args(&rest, true)?;
             Ok(Command::Run { build, args })
@@ -170,6 +182,47 @@ fn parse_init(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Init { name, lib })
+}
+
+fn parse_get(args: &[String]) -> Result<Command, String> {
+    let mut repo: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{}' for `cpm get`", s));
+            }
+            s => {
+                if repo.is_some() {
+                    return Err(format!("unexpected argument '{}' for `cpm get`", s));
+                }
+                repo = Some(s.to_string());
+            }
+        }
+    }
+    Ok(Command::Get { repo })
+}
+
+fn parse_remove(args: &[String]) -> Result<Command, String> {
+    let mut repo: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{}' for `cpm remove`", s));
+            }
+            s => {
+                if repo.is_some() {
+                    return Err(format!("unexpected argument '{}' for `cpm remove`", s));
+                }
+                repo = Some(s.to_string());
+            }
+        }
+    }
+    let Some(repo) = repo else {
+        return Err("missing required <repo> argument for `cpm remove`".to_string());
+    };
+    Ok(Command::Remove { repo })
 }
 
 fn parse_build_args(args: &[String], allow_passthrough: bool) -> Result<(BuildArgs, Vec<String>), String> {
@@ -266,5 +319,32 @@ mod tests {
                 jobs: Some(4),
             })
         );
+    }
+
+    #[test]
+    fn parse_get_command() {
+        assert_eq!(
+            parse_args(vec_s(&["get"])).unwrap(),
+            Command::Get { repo: None }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["get", "github.com/user/mymath@v1.0.0"])).unwrap(),
+            Command::Get {
+                repo: Some("github.com/user/mymath@v1.0.0".to_string())
+            }
+        );
+        assert!(parse_args(vec_s(&["get", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn parse_remove_command() {
+        assert_eq!(
+            parse_args(vec_s(&["remove", "github.com/user/mymath"])).unwrap(),
+            Command::Remove {
+                repo: "github.com/user/mymath".to_string()
+            }
+        );
+        assert!(parse_args(vec_s(&["remove"])).is_err());
+        assert!(parse_args(vec_s(&["remove", "a", "b"])).is_err());
     }
 }

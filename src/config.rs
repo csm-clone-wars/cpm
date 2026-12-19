@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,7 @@ pub struct Config {
     pub build: BuildConfig,
     pub debug: ProfileConfig,
     pub release: ProfileConfig,
+    pub dependencies: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -75,6 +76,7 @@ impl Config {
                 cflags: vec!["-O2".to_string(), "-DNDEBUG".to_string()],
                 ldflags: Vec::new(),
             },
+            dependencies: BTreeMap::new(),
         }
     }
 
@@ -142,7 +144,7 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
             let name = trimmed[1..trimmed.len() - 1].trim();
             if !matches!(
                 name,
-                "package" | "build" | "profile.debug" | "profile.release"
+                "package" | "build" | "profile.debug" | "profile.release" | "dependencies"
             ) {
                 return Err(format!("line {}: unknown section '[{}]'", line_no, name));
             }
@@ -158,28 +160,40 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
             ));
         }
 
-        let Some(eq_pos) = find_unquoted_char(trimmed, '=') else {
-            return Err(format!("line {}: expected 'key = value'", line_no));
+        let (key, rhs_start) = if section == "dependencies" && trimmed.starts_with('"') {
+            let (k, rest) = parse_quoted_string(trimmed, line_no)?;
+            if k.is_empty() {
+                return Err(format!("line {}: dependency key cannot be empty", line_no));
+            }
+            let rest = rest.trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else {
+                return Err(format!("line {}: expected 'key = value'", line_no));
+            };
+            (k, after_eq.trim())
+        } else {
+            let Some(eq_pos) = find_unquoted_char(trimmed, '=') else {
+                return Err(format!("line {}: expected 'key = value'", line_no));
+            };
+            let k = trimmed[..eq_pos].trim();
+            if k.is_empty()
+                || !k
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(format!("line {}: invalid key '{}'", line_no, k));
+            }
+            (k.to_string(), trimmed[eq_pos + 1..].trim())
         };
 
-        let key = trimmed[..eq_pos].trim();
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(format!("line {}: invalid key '{}'", line_no, key));
-        }
-
-        let full_key = format!("{}.{}", section, key);
-        if !seen_keys.insert(full_key.clone()) {
+        let full_key = format!("{}\x1f{}", section, key);
+        if !seen_keys.insert(full_key) {
             return Err(format!(
                 "line {}: duplicate key '{}' in [{}]",
                 line_no, key, section
             ));
         }
 
-        let mut rhs = trimmed[eq_pos + 1..].trim().to_string();
+        let mut rhs = rhs_start.to_string();
         if rhs.starts_with('[') && !is_array_closed(&rhs) {
             loop {
                 idx += 1;
@@ -201,7 +215,7 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
         }
 
         let value = parse_value(&rhs, line_no)?;
-        apply_key(&mut config, &section, key, value, line_no)?;
+        apply_key(&mut config, &section, &key, value, line_no)?;
         idx += 1;
     }
 
@@ -248,6 +262,10 @@ fn apply_key(
         ("profile.debug", "ldflags") => config.debug.ldflags = expect_array(value, key, line_no)?,
         ("profile.release", "cflags") => config.release.cflags = expect_array(value, key, line_no)?,
         ("profile.release", "ldflags") => config.release.ldflags = expect_array(value, key, line_no)?,
+        ("dependencies", dep_key) => {
+            let version = expect_string(value, dep_key, line_no)?;
+            config.dependencies.insert(dep_key.to_string(), version);
+        }
         _ => {
             return Err(format!(
                 "line {}: unknown key '{}' in section '[{}]'",
@@ -321,7 +339,7 @@ fn parse_value(raw: &str, line_no: usize) -> Result<Value, String> {
     ))
 }
 
-fn parse_quoted_string(input: &str, line_no: usize) -> Result<(String, &str), String> {
+pub fn parse_quoted_string(input: &str, line_no: usize) -> Result<(String, &str), String> {
     let mut chars = input.char_indices();
     let Some((_, '"')) = chars.next() else {
         return Err(format!("line {}: expected '\"'", line_no));
@@ -388,7 +406,7 @@ fn parse_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, String> 
     }
 }
 
-fn strip_comment(line: &str) -> &str {
+pub fn strip_comment(line: &str) -> &str {
     let mut in_string = false;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
@@ -458,6 +476,21 @@ fn is_array_closed(s: &str) -> bool {
         }
     }
     false
+}
+
+pub fn escape_toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn render_default_config(name: &str, project_type: ProjectType) -> String {
@@ -550,5 +583,45 @@ cflags = ["-O3", "-DNDEBUG"]
     fn rejects_invalid_type() {
         let err = parse_config("[package]\nname = \"a\"\ntype = \"exe\"\n").unwrap_err();
         assert!(err.contains("invalid package.type"));
+    }
+
+    #[test]
+    fn parse_dependencies_section() {
+        let input = r#"
+[package]
+name = "demo"
+
+[dependencies]
+"github.com/user/mymath" = "v1.0.0"
+"https://example.com/org/utils.git" = "main"
+local_lib = "HEAD"
+"#;
+        let cfg = parse_config(input).unwrap();
+        assert_eq!(
+            cfg.dependencies.get("github.com/user/mymath").map(String::as_str),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            cfg.dependencies
+                .get("https://example.com/org/utils.git")
+                .map(String::as_str),
+            Some("main")
+        );
+        assert_eq!(cfg.dependencies.get("local_lib").map(String::as_str), Some("HEAD"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_non_string_dependencies() {
+        let err = parse_config(
+            "[package]\nname = \"a\"\n[dependencies]\n\"github.com/u/r\" = \"v1\"\n\"github.com/u/r\" = \"v2\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate key"));
+
+        let err2 = parse_config(
+            "[package]\nname = \"a\"\n[dependencies]\n\"github.com/u/r\" = [\"v1\"]\n",
+        )
+        .unwrap_err();
+        assert!(err2.contains("expected string"));
     }
 }

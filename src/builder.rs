@@ -7,7 +7,14 @@ use std::time::Instant;
 
 use crate::cli::BuildArgs;
 use crate::config::{Config, ProjectType};
+use crate::deps::{ResolvedDep, resolve_all_deps, short_commit};
 use crate::util::{collect_c_files, format_command, mtime, status, status_cyan, warning};
+
+struct BuiltDeps {
+    archives: Vec<PathBuf>,
+    include_dirs: Vec<PathBuf>,
+    link_flags: Vec<String>,
+}
 
 pub struct BuildResult {
     pub artifact: PathBuf,
@@ -27,13 +34,17 @@ pub fn cmd_build(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resu
     let profile_dir = project_root.join(&config.build.output_dir).join(profile_name);
     let obj_root = profile_dir.join("obj");
 
-    let sources = discover_sources(project_root, config)?;
+    let resolved_deps = resolve_all_deps(project_root, config)?;
+    let built_deps = build_dependencies(project_root, config, &profile_dir, &resolved_deps, opts)?;
+
+    let sources = discover_sources(project_root, config, true)?;
     if sources.is_empty() {
         return Err("no C source files (.c) found in configured source directories".to_string());
     }
 
-    let cflags = build_compile_flags(project_root, config, opts.release);
-    let ldflags = build_link_flags(config, opts.release);
+    let cflags = build_compile_flags(project_root, config, opts.release, &built_deps.include_dirs);
+    let mut ldflags = build_link_flags(config, opts.release);
+    ldflags.extend(built_deps.link_flags.iter().cloned());
     let compile_stamp = format!(
         "compiler={}\nstd={}\nprofile={}\ncflags={}\n",
         config.build.compiler,
@@ -49,7 +60,7 @@ pub fn cmd_build(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resu
 
     let artifact = artifact_path(&profile_dir, config);
     let link_stamp = format!(
-        "{}ldflags={}\ntype={:?}\nname={}\nsources={}\n",
+        "{}ldflags={}\ntype={:?}\nname={}\nsources={}\ndeps={}\n",
         compile_stamp,
         ldflags.join("\x1f"),
         config.package.project_type,
@@ -57,6 +68,12 @@ pub fn cmd_build(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resu
         units
             .iter()
             .map(|u| u.rel_source.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\x1f"),
+        built_deps
+            .archives
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("\x1f")
     );
@@ -88,9 +105,18 @@ pub fn cmd_build(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resu
             .map_err(|e| format!("failed to write '{}': {}", c_stamp_path.display(), e))?;
     }
 
-    let needs_link = force_relink || recompiled_any || needs_relink(&artifact, &units);
+    let needs_link =
+        force_relink || recompiled_any || needs_relink(&artifact, &units, &built_deps.archives);
     if needs_link {
-        link_artifact(project_root, config, &units, &artifact, &ldflags, opts.verbose)?;
+        link_artifact(
+            project_root,
+            config,
+            &units,
+            &built_deps.archives,
+            &artifact,
+            &ldflags,
+            opts.verbose,
+        )?;
         fs::write(&l_stamp_path, &link_stamp)
             .map_err(|e| format!("failed to write '{}': {}", l_stamp_path.display(), e))?;
     }
@@ -111,12 +137,18 @@ pub fn cmd_build(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resu
 
 pub fn cmd_check(project_root: &Path, config: &Config, opts: &BuildArgs) -> Result<(), String> {
     let start = Instant::now();
-    let sources = discover_sources(project_root, config)?;
+    let resolved_deps = resolve_all_deps(project_root, config)?;
+    let dep_includes: Vec<PathBuf> = resolved_deps
+        .iter()
+        .flat_map(|d| d.include_dirs.iter().cloned())
+        .collect();
+
+    let sources = discover_sources(project_root, config, true)?;
     if sources.is_empty() {
         return Err("no C source files (.c) found in configured source directories".to_string());
     }
 
-    let cflags = build_compile_flags(project_root, config, opts.release);
+    let cflags = build_compile_flags(project_root, config, opts.release, &dep_includes);
     let jobs = resolve_jobs(opts.jobs, sources.len());
     let next_idx = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -242,12 +274,16 @@ pub fn cmd_test(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resul
     fs::create_dir_all(&tests_out_dir)
         .map_err(|e| format!("failed to create '{}': {}", tests_out_dir.display(), e))?;
 
-    let cflags = build_compile_flags(project_root, config, opts.release);
-    let ldflags = build_link_flags(config, opts.release);
+    let resolved_deps = resolve_all_deps(project_root, config)?;
+    let built_deps = build_dependencies(project_root, config, &profile_dir, &resolved_deps, opts)?;
+
+    let cflags = build_compile_flags(project_root, config, opts.release, &built_deps.include_dirs);
+    let mut ldflags = build_link_flags(config, opts.release);
+    ldflags.extend(built_deps.link_flags.iter().cloned());
 
     // Compile project sources excluding the binary's entry file (so tests define main()).
     let entry_abs = config.entry_path().map(|e| project_root.join(e));
-    let sources = discover_sources(project_root, config)?;
+    let sources = discover_sources(project_root, config, true)?;
     let lib_units: Vec<CompileUnit> = sources
         .iter()
         .filter(|src| {
@@ -303,6 +339,9 @@ pub fn cmd_test(project_root: &Path, config: &Config, opts: &BuildArgs) -> Resul
         args.push(test_src.to_string_lossy().into_owned());
         for u in &lib_units {
             args.push(u.object.to_string_lossy().into_owned());
+        }
+        for archive in &built_deps.archives {
+            args.push(archive.to_string_lossy().into_owned());
         }
         args.push("-o".to_string());
         args.push(test_bin.to_string_lossy().into_owned());
@@ -381,12 +420,18 @@ pub fn cmd_clean(project_root: &Path, config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-fn discover_sources(project_root: &Path, config: &Config) -> Result<Vec<PathBuf>, String> {
+fn discover_sources(
+    project_root: &Path,
+    config: &Config,
+    warn_missing: bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for src_entry in &config.build.src {
         let path = project_root.join(src_entry);
         if !path.exists() {
-            warning(&format!("source path '{}' does not exist", src_entry));
+            if warn_missing {
+                warning(&format!("source path '{}' does not exist", src_entry));
+            }
             continue;
         }
         collect_c_files(&path, &mut files)?;
@@ -396,7 +441,162 @@ fn discover_sources(project_root: &Path, config: &Config) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
-fn build_compile_flags(project_root: &Path, config: &Config, release: bool) -> Vec<String> {
+fn build_dependencies(
+    project_root: &Path,
+    root_config: &Config,
+    profile_dir: &Path,
+    resolved_deps: &[ResolvedDep],
+    opts: &BuildArgs,
+) -> Result<BuiltDeps, String> {
+    if resolved_deps.is_empty() {
+        return Ok(BuiltDeps {
+            archives: Vec::new(),
+            include_dirs: Vec::new(),
+            link_flags: Vec::new(),
+        });
+    }
+
+    let profile_name = if opts.release { "release" } else { "debug" };
+    let deps_dir = profile_dir.join("deps");
+    let mut all_include_dirs = Vec::new();
+    for dep in resolved_deps {
+        for inc in &dep.include_dirs {
+            if !all_include_dirs.contains(inc) {
+                all_include_dirs.push(inc.clone());
+            }
+        }
+    }
+
+    let mut archives = Vec::new();
+    let mut link_flags = Vec::new();
+
+    for dep in resolved_deps {
+        link_flags.extend(build_link_flags(&dep.config, opts.release));
+
+        let sources = discover_sources(&dep.path, &dep.config, dep.include_dirs.is_empty())?;
+        if sources.is_empty() {
+            continue;
+        }
+
+        let dep_build_dir = deps_dir.join(format!(
+            "{}-{}",
+            dep.config.package.name,
+            short_commit(&dep.commit)
+        ));
+        let obj_root = dep_build_dir.join("obj");
+        fs::create_dir_all(&obj_root)
+            .map_err(|e| format!("failed to create '{}': {}", obj_root.display(), e))?;
+
+        let mut dep_includes = dep.include_dirs.clone();
+        for inc in &all_include_dirs {
+            if !dep_includes.contains(inc) {
+                dep_includes.push(inc.clone());
+            }
+        }
+
+        let mut cflags = Vec::new();
+        cflags.push(format!("-std={}", dep.config.build.std));
+        for inc in &dep_includes {
+            cflags.push(format!("-I{}", inc.display()));
+        }
+        cflags.extend(dep.config.build.cflags.iter().cloned());
+        cflags.extend(dep.config.profile(opts.release).cflags.iter().cloned());
+
+        let compile_stamp = format!(
+            "compiler={}\nstd={}\nprofile={}\ncflags={}\n",
+            root_config.build.compiler,
+            dep.config.build.std,
+            profile_name,
+            cflags.join("\x1f")
+        );
+
+        let units: Vec<CompileUnit> = sources
+            .iter()
+            .map(|src| make_compile_unit(&dep.path, &obj_root, src))
+            .collect();
+
+        let archive = dep_build_dir.join(format!("lib{}.a", dep.config.package.name));
+        let link_stamp = format!(
+            "{}name={}\nsources={}\n",
+            compile_stamp,
+            dep.config.package.name,
+            units
+                .iter()
+                .map(|u| u.rel_source.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\x1f")
+        );
+
+        let c_stamp_path = dep_build_dir.join(".compile_stamp");
+        let l_stamp_path = dep_build_dir.join(".link_stamp");
+        let force_recompile =
+            fs::read_to_string(&c_stamp_path).ok().as_deref() != Some(&compile_stamp);
+        let force_relink = force_recompile
+            || fs::read_to_string(&l_stamp_path).ok().as_deref() != Some(&link_stamp);
+
+        let to_compile: Vec<&CompileUnit> = units
+            .iter()
+            .filter(|u| force_recompile || needs_recompile(&dep.path, u))
+            .collect();
+
+        let recompiled_any = !to_compile.is_empty();
+        if recompiled_any {
+            compile_units(
+                &dep.path,
+                &root_config.build.compiler,
+                &cflags,
+                &to_compile,
+                opts,
+            )?;
+            fs::write(&c_stamp_path, &compile_stamp)
+                .map_err(|e| format!("failed to write '{}': {}", c_stamp_path.display(), e))?;
+        }
+
+        if force_relink || recompiled_any || needs_relink(&archive, &units, &[]) {
+            let rel_out = relative_display(project_root, &archive);
+            status("Archiving", &format!("{} ({})", dep.module, rel_out));
+            if archive.exists() {
+                fs::remove_file(&archive)
+                    .map_err(|e| format!("failed to replace '{}': {}", archive.display(), e))?;
+            }
+            let mut args = vec!["rcs".to_string(), archive.to_string_lossy().into_owned()];
+            for u in &units {
+                args.push(u.object.to_string_lossy().into_owned());
+            }
+            if opts.verbose {
+                eprintln!("  {}", format_command("ar", &args));
+            }
+            let out = Command::new("ar")
+                .current_dir(project_root)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("failed to invoke 'ar': {}", e))?;
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+            if !out.status.success() {
+                return Err(format!("archiving failed for dependency '{}'", dep.module));
+            }
+            fs::write(&l_stamp_path, &link_stamp)
+                .map_err(|e| format!("failed to write '{}': {}", l_stamp_path.display(), e))?;
+        }
+
+        archives.push(archive);
+    }
+
+    Ok(BuiltDeps {
+        archives,
+        include_dirs: all_include_dirs,
+        link_flags,
+    })
+}
+
+fn build_compile_flags(
+    project_root: &Path,
+    config: &Config,
+    release: bool,
+    extra_include_dirs: &[PathBuf],
+) -> Vec<String> {
     let mut flags = Vec::new();
     flags.push(format!("-std={}", config.build.std));
 
@@ -407,6 +607,10 @@ fn build_compile_flags(project_root: &Path, config: &Config, release: bool) -> V
         } else if config.build.include_explicit {
             warning(&format!("include directory '{}' does not exist", inc));
         }
+    }
+
+    for inc in extra_include_dirs {
+        flags.push(format!("-I{}", inc.display()));
     }
 
     flags.extend(config.build.cflags.iter().cloned());
@@ -488,7 +692,7 @@ fn needs_recompile(project_root: &Path, unit: &CompileUnit) -> bool {
     false
 }
 
-fn needs_relink(artifact: &Path, units: &[CompileUnit]) -> bool {
+fn needs_relink(artifact: &Path, units: &[CompileUnit], dep_archives: &[PathBuf]) -> bool {
     let Some(out_mtime) = mtime(artifact) else {
         return true;
     };
@@ -497,6 +701,14 @@ fn needs_relink(artifact: &Path, units: &[CompileUnit]) -> bool {
             return true;
         };
         if obj_mtime > out_mtime {
+            return true;
+        }
+    }
+    for archive in dep_archives {
+        let Some(arch_mtime) = mtime(archive) else {
+            return true;
+        };
+        if arch_mtime > out_mtime {
             return true;
         }
     }
@@ -600,6 +812,7 @@ fn link_artifact(
     project_root: &Path,
     config: &Config,
     units: &[CompileUnit],
+    dep_archives: &[PathBuf],
     artifact: &Path,
     ldflags: &[String],
     verbose: bool,
@@ -612,6 +825,9 @@ fn link_artifact(
                 .iter()
                 .map(|u| u.object.to_string_lossy().into_owned())
                 .collect();
+            for archive in dep_archives {
+                args.push(archive.to_string_lossy().into_owned());
+            }
             args.push("-o".to_string());
             args.push(artifact.to_string_lossy().into_owned());
             args.extend(ldflags.iter().cloned());
