@@ -159,6 +159,9 @@ mylib/
 | --- | --- | --- |
 | `new` | `cpm new <path> [--name <NAME>] [--lib]` | Create a new project directory with starter files |
 | `init` | `cpm init [--name <NAME>] [--lib]` | Initialize `cpm.toml` and missing starter files in the current directory |
+| `ch` | `cpm ch <name>...` | Create matching `.c` and `.h` files (`.c` includes `.h`; `.h` has a project-prefixed guard) |
+| `c` | `cpm c <name>...` | Create `.c` source file(s) in the first configured `src` directory |
+| `h` | `cpm h <name>...` | Create `.h` header file(s) with a project-prefixed guard in the first configured `include` directory |
 | `build` | `cpm build [BUILD_OPTS]` | Compile sources and link executable (or archive static library) |
 | `check` | `cpm check [BUILD_OPTS]` | Run `gcc -fsyntax-only` on all sources without linking |
 | `run` | `cpm run [BUILD_OPTS] [-- <args>...]` | Build (if needed) and execute a binary project |
@@ -290,6 +293,41 @@ Managed automatically by `cpm get` and `cpm remove`. Resolved exact commits are 
 ## 6. Working with Multi-File Projects & Headers
 
 `cpm` recursively finds every `.c` file under every directory listed in `[build].src` (in sorted order). Subdirectories inside `src/` and `include/` work automatically.
+
+### Generating Source & Header Files (`cpm ch`, `cpm c`, `cpm h`)
+
+Scaffold new `.c` and `.h` files quickly from anywhere inside your project:
+
+```sh
+cpm ch utils          # creates include/utils.h and src/utils.c
+cpm ch net/http parser # creates multiple pairs (nested dirs are created automatically)
+cpm c scratch         # creates src/scratch.c only (also accepts scratch.c)
+cpm h types           # creates include/types.h only (also accepts types.h)
+```
+
+For a project named `my-app`, running `cpm ch net/http` generates:
+
+`include/net/http.h`:
+
+```c
+#ifndef MY_APP_NET_HTTP_H
+#define MY_APP_NET_HTTP_H
+
+#endif /* MY_APP_NET_HTTP_H */
+```
+
+`src/net/http.c`:
+
+```c
+#include "net/http.h"
+```
+
+Key behaviors:
+- **Header guards:** Formatted as `<PROJECT>_<PATH>_H` in uppercase, with non-alphanumeric characters (such as `-`, `/`, and `.`) replaced by `_`.
+- **Target directories:** Uses the first entry in `[build].src` and `[build].include` (falling back to `src/` and `include/` if empty, or the parent directory if the first `src` entry points to a file).
+- **Safe batch creation:** Validates every argument and checks for duplicates and existing files before writing anything, so a failing `cpm ch` never leaves a half-created pair.
+- **Name rules:** Names must be relative paths containing only letters, digits, `-`, `_`, or `.` (no `..`, absolute paths, or trailing slashes). Trailing `.c`/`.h` extensions are stripped automatically where matching; passing `.h` to `cpm c` or `.c` to `cpm h` returns an error.
+- **Empty source files:** `cpm c` creates an empty `.c` file with no boilerplate `#include`.
 
 Example layout:
 
@@ -798,7 +836,7 @@ Object files mirror your source tree under `<output_dir>/<profile>/obj/` (for ex
 
 ### Running from Subdirectories
 
-Like Cargo, `cpm` walks upward from your current working directory to find `cpm.toml`. You can run `cpm build`, `cpm check`, `cpm run`, `cpm test`, `cpm get`, `cpm remove`, or `cpm clean` from `src/`, `include/`, or any nested folder inside your project.
+Like Cargo, `cpm` walks upward from your current working directory to find `cpm.toml`. You can run `cpm ch`, `cpm c`, `cpm h`, `cpm build`, `cpm check`, `cpm run`, `cpm test`, `cpm get`, `cpm remove`, or `cpm clean` from `src/`, `include/`, or any nested folder inside your project.
 
 ### Disabling Colors
 
@@ -846,6 +884,8 @@ Removes `output_dir` (default: `build/`).
 | `dependency '...' is a binary project, not a library` | `cpm get` only accepts `type = "lib"` repositories. |
 | `failed to invoke 'git'` | Install `git` and ensure it is on `PATH` when fetching git dependencies. |
 | `dependency '...' is not listed in [dependencies]` | Check the exact key in `cpm.toml` before running `cpm remove`. |
+| `file '...' already exists` | `cpm ch`, `cpm c`, and `cpm h` refuse to overwrite existing files. Pick another name or remove the existing file first. |
+| `expected a .c file name, not '.h'` (or vice versa) | Use `cpm h` for headers, `cpm c` for sources, or `cpm ch` to create a matching pair. |
 
 ### Debugging a Build
 

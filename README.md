@@ -12,6 +12,7 @@ See [TUTORIAL.md](TUTORIAL.md) for a complete walkthrough and reference.
 - Supports both binary (`bin`) and static library (`lib`, archived with `ar`) projects
 - Debug (`-g -O0`) and release (`-O2 -DNDEBUG`) profiles
 - Built-in `check` (`-fsyntax-only`) and `test` runner for `tests/*.c`
+- Quick source/header scaffolding via `cpm ch`, `cpm c`, and `cpm h` (with project-prefixed header guards)
 - Go-like git dependencies via `cpm get <repo>[@<ref>]` and `cpm remove <repo>` with global caching and `cpm.lock`
 - Discovers `cpm.toml` automatically in the current or any parent directory
 
@@ -32,6 +33,7 @@ cargo install --path .
 ```sh
 cpm new hello
 cd hello
+cpm ch utils
 cpm run
 ```
 
@@ -49,6 +51,9 @@ cpm build
 | --- | --- |
 | `cpm new <path> [--name <name>] [--lib]` | Create a new C project directory |
 | `cpm init [--name <name>] [--lib]` | Initialize a project in the current directory |
+| `cpm ch <name>...` | Create matching `.c` and `.h` files (`.c` includes `.h`; `.h` has a project-prefixed guard) |
+| `cpm c <name>...` | Create `.c` source file(s) in `src/` |
+| `cpm h <name>...` | Create `.h` header file(s) with a project-prefixed guard in `include/` |
 | `cpm build [--release] [-v] [-j N]` | Compile and link the project |
 | `cpm check [--release] [-v] [-j N]` | Syntax-check sources without linking |
 | `cpm run [--release] [-v] [-- <args>...]` | Build and run the binary |

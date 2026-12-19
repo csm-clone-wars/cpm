@@ -42,6 +42,11 @@ fn run() -> Result<i32, String> {
             project::cmd_init(&cwd, name.as_deref(), lib)?;
             Ok(0)
         }
+        Command::Create { kind, names } => {
+            let (root, cfg) = load_current_project()?;
+            project::cmd_create(&root, &cfg, kind, &names)?;
+            Ok(0)
+        }
         Command::Build(opts) => {
             let (root, cfg) = load_current_project()?;
             builder::cmd_build(&root, &cfg, &opts)?;

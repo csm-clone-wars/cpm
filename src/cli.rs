@@ -1,3 +1,10 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateKind {
+    Pair,
+    Source,
+    Header,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     New {
@@ -8,6 +15,10 @@ pub enum Command {
     Init {
         name: Option<String>,
         lib: bool,
+    },
+    Create {
+        kind: CreateKind,
+        names: Vec<String>,
     },
     Build(BuildArgs),
     Check(BuildArgs),
@@ -47,6 +58,9 @@ USAGE:
 COMMANDS:
     new <path>      Create a new C project directory
     init            Initialize a C project in the current directory
+    ch <name>...    Create matching .c and .h files (with include and guard)
+    c <name>...     Create .c source file(s) in src/
+    h <name>...     Create .h header file(s) with project-prefixed guard in include/
     build           Compile the current project
     check           Syntax-check the current project without linking
     run             Build and run the current binary project
@@ -68,6 +82,10 @@ OPTIONS:
 EXAMPLES:
     cpm new hello
     cd hello && cpm run
+    cpm ch utils
+    cpm ch net/http
+    cpm c scratch
+    cpm h types
     cpm build --release
     cpm test
     cpm get github.com/user/mymath@v1.0.0
@@ -90,6 +108,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         "-V" | "--version" | "version" => Ok(Command::Version),
         "new" => parse_new(&rest),
         "init" => parse_init(&rest),
+        "ch" => parse_create(&rest, "ch", CreateKind::Pair),
+        "c" => parse_create(&rest, "c", CreateKind::Source),
+        "h" => parse_create(&rest, "h", CreateKind::Header),
         "build" => Ok(Command::Build(parse_build_args(&rest, false)?.0)),
         "check" => Ok(Command::Check(parse_build_args(&rest, false)?.0)),
         "test" => Ok(Command::Test(parse_build_args(&rest, false)?.0)),
@@ -182,6 +203,26 @@ fn parse_init(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Init { name, lib })
+}
+
+fn parse_create(args: &[String], cmd_name: &str, kind: CreateKind) -> Result<Command, String> {
+    let mut names = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{}' for `cpm {}`", s, cmd_name));
+            }
+            s => names.push(s.to_string()),
+        }
+    }
+    if names.is_empty() {
+        return Err(format!(
+            "missing required <name> argument for `cpm {}`",
+            cmd_name
+        ));
+    }
+    Ok(Command::Create { kind, names })
 }
 
 fn parse_get(args: &[String]) -> Result<Command, String> {
@@ -346,5 +387,44 @@ mod tests {
         );
         assert!(parse_args(vec_s(&["remove"])).is_err());
         assert!(parse_args(vec_s(&["remove", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn parse_create_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["ch", "utils"])).unwrap(),
+            Command::Create {
+                kind: CreateKind::Pair,
+                names: vec_s(&["utils"]),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["ch", "net/http", "parser"])).unwrap(),
+            Command::Create {
+                kind: CreateKind::Pair,
+                names: vec_s(&["net/http", "parser"]),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["c", "scratch.c"])).unwrap(),
+            Command::Create {
+                kind: CreateKind::Source,
+                names: vec_s(&["scratch.c"]),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["h", "types.h"])).unwrap(),
+            Command::Create {
+                kind: CreateKind::Header,
+                names: vec_s(&["types.h"]),
+            }
+        );
+        assert_eq!(parse_args(vec_s(&["ch", "--help"])).unwrap(), Command::Help);
+        assert_eq!(parse_args(vec_s(&["c", "-h"])).unwrap(), Command::Help);
+        assert_eq!(parse_args(vec_s(&["h", "--help"])).unwrap(), Command::Help);
+        assert!(parse_args(vec_s(&["ch"])).is_err());
+        assert!(parse_args(vec_s(&["c"])).is_err());
+        assert!(parse_args(vec_s(&["h"])).is_err());
+        assert!(parse_args(vec_s(&["ch", "--unknown"])).is_err());
     }
 }
